@@ -11,6 +11,7 @@ use embassy_futures::select::{Either3, select3};
 use moonblokz_radio_lib::{
     IncomingMessageItem, MAX_NODE_COUNT, MessageType, RADIO_MAX_PACKET_COUNT,
     RadioCommunicationManager,
+    node_scope::in_node,
     radio_devices::simulator::{
         RadioInputQueue, RadioInputQueueSender, RadioOutputQueue, RadioOutputQueueReceiver,
     },
@@ -301,6 +302,21 @@ impl NodeContext {
 /// - Accept incoming control messages (packets to deliver, sends, CAD results).
 #[embassy_executor::task(pool_size = MAX_NODE_COUNT)]
 pub async fn node_task(
+    spawner: Spawner,
+    radio_module_config: RadioModuleConfig,
+    node_id: u32,
+    out_tx: NodesOutputQueueSender,
+    in_rx: NodeInputQueueReceiver,
+) {
+    // The log lines of the calls made here belong to the node (DEC-626).
+    in_node(
+        node_id,
+        run_node(spawner, radio_module_config, node_id, out_tx, in_rx),
+    )
+    .await
+}
+
+async fn run_node(
     spawner: Spawner,
     radio_module_config: RadioModuleConfig,
     node_id: u32,

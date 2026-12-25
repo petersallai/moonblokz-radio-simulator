@@ -242,7 +242,7 @@ fn main() {
         .filter(Some("moonblokz_radio_lib"), LevelFilter::Info)
         .build();
 
-    // Wrap it in our TeeLogger that captures moonblokz_radio_lib logs
+    // Wrap it in our TeeLogger that captures the nodes' logs
     let tee_logger = simulation::log_capture::TeeLogger::new(env_logger);
     let max_level = tee_logger.filter();
 
