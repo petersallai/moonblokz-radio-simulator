@@ -1,15 +1,13 @@
-//! Log capture for routing moonblokz_radio_lib logs to per-node log streams.
+//! Log capture for routing the log lines of simulated nodes to per-node log streams.
 //!
-//! This module provides a custom logger that intercepts log messages from the
-//! `moonblokz_radio_lib` crate, extracts the node ID from the `[N]` prefix in
-//! the log message, and routes them to a global buffer for later distribution
-//! to the appropriate node's log history.
-//!
-//! The log format from moonblokz_radio_lib is: `[node_id] message content`
-//! For example: `[49] RX handler task started`
+//! No log record contains the node's own identifier (DEC-626). Each node's tasks
+//! run in `moonblokz_radio_lib::node_scope::in_node`, so the logger asks which
+//! node is running, puts `[node_id]` in front of the printed text, and buffers
+//! the line for that node's log history.
 
 use embassy_time::Instant;
 use log::{Level, Log, Metadata, Record};
+use moonblokz_radio_lib::node_scope::current_node;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
@@ -18,7 +16,7 @@ use super::types::LogLevel;
 /// Maximum number of log entries to buffer before they're consumed.
 const LOG_BUFFER_CAPACITY: usize = 10000;
 
-/// A captured log entry with extracted node ID.
+/// A captured log entry of one node.
 #[derive(Clone)]
 pub struct CapturedLogEntry {
     pub node_id: u32,
@@ -57,23 +55,6 @@ fn push_log_entry(entry: CapturedLogEntry) {
     }
 }
 
-/// Extract the node ID from a log message with format `[N] ...`.
-/// Returns (node_id, remaining_message) if successful.
-fn extract_node_id(message: &str) -> Option<(u32, &str)> {
-    let trimmed = message.trim_start();
-    if !trimmed.starts_with('[') {
-        return None;
-    }
-
-    let end_bracket = trimmed.find(']')?;
-    let node_id_str = &trimmed[1..end_bracket];
-    let node_id: u32 = node_id_str.parse().ok()?;
-
-    // Get the rest of the message after the bracket
-    let rest = trimmed[end_bracket + 1..].trim_start();
-    Some((node_id, rest))
-}
-
 /// Convert log::Level to our LogLevel enum.
 fn convert_level(level: Level) -> LogLevel {
     match level {
@@ -85,7 +66,7 @@ fn convert_level(level: Level) -> LogLevel {
     }
 }
 
-/// A tee logger that forwards to the original logger and captures moonblokz_radio_lib logs.
+/// A tee logger that forwards to the original logger and captures the nodes' logs.
 pub struct TeeLogger {
     inner: env_logger::Logger,
 }
@@ -107,23 +88,21 @@ impl Log for TeeLogger {
     }
 
     fn log(&self, record: &Record) {
-        // Always forward to the inner logger first
-        self.inner.log(record);
-
-        // Only capture logs from moonblokz_radio_lib
-        if let Some(module) = record.module_path() {
-            if module.starts_with("moonblokz_radio_lib") {
-                let message = format!("{}", record.args());
-                if let Some((node_id, content)) = extract_node_id(&message) {
-                    push_log_entry(CapturedLogEntry {
-                        node_id,
-                        timestamp: Instant::now(),
-                        content: content.to_string(),
-                        level: convert_level(record.level()),
-                    });
-                }
-            }
-        }
+        let Some(node_id) = current_node() else {
+            return self.inner.log(record);
+        };
+        self.inner.log(
+            &Record::builder()
+                .metadata(record.metadata().clone())
+                .args(format_args!("[{}] {}", node_id, record.args()))
+                .build(),
+        );
+        push_log_entry(CapturedLogEntry {
+            node_id,
+            timestamp: Instant::now(),
+            content: record.args().to_string(),
+            level: convert_level(record.level()),
+        });
     }
 
     fn flush(&self) {
@@ -134,16 +113,59 @@ impl Log for TeeLogger {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use moonblokz_radio_lib::node_scope::in_node;
+    use std::io::Write;
+    use std::sync::Arc;
 
+    #[derive(Clone, Default)]
+    struct Printed(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Printed {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The printed line has the identifier in front of its text, the buffered
+    /// one beside it, and a line outside a node has none.
     #[test]
-    fn test_extract_node_id() {
-        assert_eq!(
-            extract_node_id("[49] RX handler started"),
-            Some((49, "RX handler started"))
+    fn a_nodes_line_is_printed_with_its_identifier_and_captured() {
+        init_log_capture();
+        let printed = Printed::default();
+        let logger = TeeLogger::new(
+            env_logger::Builder::new()
+                .filter_level(log::LevelFilter::Trace)
+                .target(env_logger::Target::Pipe(Box::new(printed.clone())))
+                .build(),
         );
-        assert_eq!(extract_node_id("[1] Test"), Some((1, "Test")));
-        assert_eq!(extract_node_id("[123] "), Some((123, "")));
-        assert_eq!(extract_node_id("No bracket"), None);
-        assert_eq!(extract_node_id("[abc] Not a number"), None);
+        let line = |text: &str| {
+            logger.log(
+                &Record::builder()
+                    .level(Level::Info)
+                    .module_path(Some("moonblokz_radio_lib::rx_handler"))
+                    .target("moonblokz_radio_lib::rx_handler")
+                    .args(format_args!("{text}"))
+                    .build(),
+            )
+        };
+        embassy_futures::block_on(in_node(49, async { line("RX handler task started") }));
+        line("no node");
+
+        let captured = drain_captured_logs();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].node_id, 49);
+        assert_eq!(captured[0].content, "RX handler task started");
+
+        let printed = String::from_utf8(printed.0.lock().unwrap().clone()).unwrap();
+        let mut lines = printed.lines();
+        let line = lines.next().unwrap();
+        assert!(
+            line.ends_with("INFO  moonblokz_radio_lib::rx_handler] [49] RX handler task started"),
+            "{line}"
+        );
+        assert!(lines.next().unwrap().ends_with("] no node"));
     }
 }

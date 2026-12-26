@@ -962,8 +962,8 @@ fn adjust_auto_speed(
     }
 }
 
-/// Distribute captured logs from moonblokz_radio_lib to corresponding nodes.
-/// Logs are parsed for node_id prefix ([N]) and routed to the appropriate node's log buffer.
+/// Distribute captured logs to corresponding nodes.
+/// Each entry carries its node and is routed to the appropriate node's log buffer.
 fn distribute_captured_logs(
     nodes_map: &mut std::collections::HashMap<u32, Node>,
     connection_matrix_parser: &mut ConnectionMatrixParser,
@@ -1219,7 +1219,7 @@ pub async fn network_task(
                     }
                 }
 
-                // Distribute captured logs from moonblokz_radio_lib to nodes
+                // Distribute captured logs to nodes
                 distribute_captured_logs(
                     &mut nodes_map,
                     &mut connection_matrix_parser,
